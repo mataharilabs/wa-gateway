@@ -30,6 +30,53 @@ function normalizeJid(to) {
   return `${d}@s.whatsapp.net`;
 }
 
+// Ambil versi WhatsApp Web LANGSUNG dari sw.js. Lebih mutakhir daripada
+// fetchLatestBaileysVersion() yang membaca file versi di GitHub Baileys — versi
+// usang dari situ memicu WA menolak koneksi (close 405) → QR tak pernah terbit.
+// Ref: WhiskeySockets/Baileys#2943.
+async function fetchWaWebVersion() {
+  const res = await fetch("https://web.whatsapp.com/sw.js", {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      Accept: "*/*",
+      "Accept-Language": "en-US,en;q=0.9",
+      "Service-Worker": "script",
+      "Sec-Fetch-Site": "same-origin",
+      "Sec-Fetch-Mode": "same-origin",
+      "Sec-Fetch-Dest": "serviceworker",
+    },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`sw.js HTTP ${res.status}`);
+  const text = await res.text();
+  const m = text.match(/client_revision\D+(\d+)/);
+  if (!m) throw new Error("client_revision tidak ditemukan di sw.js");
+  return [2, 3000, Number(m[1])];
+}
+
+// Versi WA Web: utamakan dari sw.js, fallback ke file versi Baileys.
+async function resolveWaVersion() {
+  try {
+    const version = await fetchWaWebVersion();
+    logger.warn(`WA Web version (sw.js): ${version.join(".")}`);
+    return version;
+  } catch (e1) {
+    logger.warn(`sw.js gagal (${e1?.message || e1}); fallback ke Baileys`);
+    try {
+      const { version } = await fetchLatestBaileysVersion();
+      logger.warn(
+        `WA Web version (baileys): ${Array.isArray(version) ? version.join(".") : version}`
+      );
+      return version;
+    } catch (e2) {
+      logger.warn(`Gagal ambil versi WA: ${e2?.message || e2}`);
+      return undefined; // Baileys pakai default bawaan
+    }
+  }
+}
+
 export async function start() {
   if (state.starting) return;
   state.starting = true;
@@ -38,15 +85,8 @@ export async function start() {
 
     const { state: authState, saveCreds } = await useMultiFileAuthState(DATA_DIR);
 
-    // WAJIB: pakai versi WhatsApp Web terbaru. Versi bawaan yang usang membuat
-    // WA menolak koneksi (close code 405) sehingga QR tak pernah terbit.
-    let version;
-    try {
-      ({ version } = await fetchLatestBaileysVersion());
-      logger.warn(`WA Web version: ${Array.isArray(version) ? version.join(".") : version}`);
-    } catch (e) {
-      logger.warn(`Gagal ambil versi WA terbaru: ${e?.message || e}`);
-    }
+    // WAJIB: pakai versi WhatsApp Web terbaru (dari sw.js). Versi usang → 405.
+    const version = await resolveWaVersion();
 
     const sock = makeWASocket({
       version,
