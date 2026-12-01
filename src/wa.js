@@ -4,15 +4,13 @@ import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
   Browsers,
+  fetchLatestBaileysVersion,
 } from "baileys";
 import QRCode from "qrcode";
 import pino from "pino";
 
 const DATA_DIR = process.env.DATA_DIR || "./data/auth";
 const logger = pino({ level: process.env.LOG_LEVEL || "warn" });
-// Setelah sekian kali gagal sambung ulang (bukan logout bersih), anggap sesi
-// rusak → bersihkan kredensial agar QR pairing baru muncul (tidak loop diam).
-const MAX_RECONNECT = Number(process.env.MAX_RECONNECT || 5);
 
 // State koneksi disimpan di memori proses (proses ini WAJIB hidup 24 jam).
 const state = {
@@ -40,7 +38,18 @@ export async function start() {
 
     const { state: authState, saveCreds } = await useMultiFileAuthState(DATA_DIR);
 
+    // WAJIB: pakai versi WhatsApp Web terbaru. Versi bawaan yang usang membuat
+    // WA menolak koneksi (close code 405) sehingga QR tak pernah terbit.
+    let version;
+    try {
+      ({ version } = await fetchLatestBaileysVersion());
+      logger.warn(`WA Web version: ${Array.isArray(version) ? version.join(".") : version}`);
+    } catch (e) {
+      logger.warn(`Gagal ambil versi WA terbaru: ${e?.message || e}`);
+    }
+
     const sock = makeWASocket({
+      version,
       auth: authState,
       logger,
       printQRInTerminal: false,
@@ -76,23 +85,27 @@ export async function start() {
       if (connection === "close") {
         state.connected = false;
         const code = lastDisconnect?.error?.output?.statusCode;
-        const loggedOut = code === DisconnectReason.loggedOut;
+        // Hanya 401 (logout) / 403 (diblokir) yang menandakan sesi tak valid →
+        // bersihkan agar scan ulang (QR baru). Kode lain (mis. 405/428/515)
+        // transient → JANGAN hapus kredensial (nanti paksa scan ulang sia-sia).
+        const invalidSession =
+          code === DisconnectReason.loggedOut || code === 403;
         state.retries += 1;
         logger.warn(
-          `WA terputus (code=${code}) loggedOut=${loggedOut} retries=${state.retries}`
+          `WA terputus (code=${code}) invalidSession=${invalidSession} retries=${state.retries}`
         );
-        // Logout bersih ATAU gagal sambung ulang berkali-kali (sesi kemungkinan
-        // rusak) → bersihkan kredensial agar pairing baru + QR muncul. Tanpa ini,
-        // gateway bisa loop sambung-ulang diam dengan sesi mati (QR tak muncul).
-        if (loggedOut || state.retries >= MAX_RECONNECT) {
+        if (invalidSession) {
           await rm(DATA_DIR, { recursive: true, force: true }).catch(() => {});
           state.phone = null;
           state.qrPng = null;
           state.retries = 0;
           start();
         } else {
-          // Putus sementara → sambung ulang otomatis (kredensial masih dipakai).
-          setTimeout(() => start(), 2000);
+          // Backoff eksponensial (maks 60 dtk). Reconnect terlalu agresif bisa
+          // memicu penolakan WhatsApp (close 405) — beri jeda agar block mereda.
+          const delay = Math.min(60000, 2000 * 2 ** Math.min(state.retries - 1, 5));
+          logger.warn(`Sambung ulang dalam ${Math.round(delay / 1000)} dtk…`);
+          setTimeout(() => start(), delay);
         }
       }
     });
