@@ -22,6 +22,7 @@ const state = {
   qrPng: null, // data URL PNG QR terbaru (null bila sudah tersambung)
   starting: false,
   retries: 0, // jumlah gagal sambung ulang beruntun (reset saat "open")
+  startFails: 0, // jumlah gagal start() beruntun (reset saat sukses)
 };
 
 function normalizeJid(to) {
@@ -34,68 +35,82 @@ function normalizeJid(to) {
 export async function start() {
   if (state.starting) return;
   state.starting = true;
-  mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    mkdirSync(DATA_DIR, { recursive: true });
 
-  const { state: authState, saveCreds } = await useMultiFileAuthState(DATA_DIR);
+    const { state: authState, saveCreds } = await useMultiFileAuthState(DATA_DIR);
 
-  const sock = makeWASocket({
-    auth: authState,
-    logger,
-    printQRInTerminal: false,
-    browser: Browsers.appropriate("Chrome"),
-    syncFullHistory: false,
-    markOnlineOnConnect: false,
-  });
-  state.sock = sock;
-  state.starting = false;
+    const sock = makeWASocket({
+      auth: authState,
+      logger,
+      printQRInTerminal: false,
+      browser: Browsers.appropriate("Chrome"),
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+    });
+    state.sock = sock;
+    state.startFails = 0;
 
-  sock.ev.on("creds.update", saveCreds);
+    sock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+    sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr } = update;
 
-    if (qr) {
-      // Tersedia QR pairing baru → render ke PNG untuk ditampilkan SSO.
-      try {
-        state.qrPng = await QRCode.toDataURL(qr, { margin: 1, width: 300 });
-      } catch {
-        state.qrPng = null;
+      if (qr) {
+        // Tersedia QR pairing baru → render ke PNG untuk ditampilkan SSO.
+        try {
+          state.qrPng = await QRCode.toDataURL(qr, { margin: 1, width: 300 });
+        } catch {
+          state.qrPng = null;
+        }
       }
-    }
 
-    if (connection === "open") {
-      state.connected = true;
-      state.qrPng = null;
-      state.retries = 0;
-      state.phone = sock.user?.id ? sock.user.id.split(":")[0] : null;
-      logger.warn(`WA tersambung sebagai ${state.phone}`);
-    }
-
-    if (connection === "close") {
-      state.connected = false;
-      const code = lastDisconnect?.error?.output?.statusCode;
-      const loggedOut = code === DisconnectReason.loggedOut;
-      state.retries += 1;
-      logger.warn(
-        `WA terputus (code=${code}) loggedOut=${loggedOut} retries=${state.retries}`
-      );
-      // Logout bersih ATAU gagal sambung ulang berkali-kali (sesi kemungkinan
-      // rusak) → bersihkan kredensial agar pairing baru + QR muncul. Tanpa ini,
-      // gateway bisa loop sambung-ulang diam dengan sesi mati (QR tak muncul).
-      if (loggedOut || state.retries >= MAX_RECONNECT) {
-        await rm(DATA_DIR, { recursive: true, force: true }).catch(() => {});
-        state.phone = null;
+      if (connection === "open") {
+        state.connected = true;
         state.qrPng = null;
         state.retries = 0;
-        start();
-      } else {
-        // Putus sementara → sambung ulang otomatis (kredensial masih dipakai).
-        setTimeout(() => start(), 2000);
+        state.phone = sock.user?.id ? sock.user.id.split(":")[0] : null;
+        logger.warn(`WA tersambung sebagai ${state.phone}`);
       }
-    }
-  });
 
-  return sock;
+      if (connection === "close") {
+        state.connected = false;
+        const code = lastDisconnect?.error?.output?.statusCode;
+        const loggedOut = code === DisconnectReason.loggedOut;
+        state.retries += 1;
+        logger.warn(
+          `WA terputus (code=${code}) loggedOut=${loggedOut} retries=${state.retries}`
+        );
+        // Logout bersih ATAU gagal sambung ulang berkali-kali (sesi kemungkinan
+        // rusak) → bersihkan kredensial agar pairing baru + QR muncul. Tanpa ini,
+        // gateway bisa loop sambung-ulang diam dengan sesi mati (QR tak muncul).
+        if (loggedOut || state.retries >= MAX_RECONNECT) {
+          await rm(DATA_DIR, { recursive: true, force: true }).catch(() => {});
+          state.phone = null;
+          state.qrPng = null;
+          state.retries = 0;
+          start();
+        } else {
+          // Putus sementara → sambung ulang otomatis (kredensial masih dipakai).
+          setTimeout(() => start(), 2000);
+        }
+      }
+    });
+  } catch (e) {
+    // Gagal memulai (mis. file kredensial rusak). JANGAN biarkan state.starting
+    // macet — itu yang bikin gateway nyangkut "connecting" selamanya & logout pun
+    // tak bisa memulihkan. Reset, coba lagi; setelah beberapa gagal, bersihkan
+    // sesi agar mulai bersih (QR baru).
+    state.startFails = (state.startFails || 0) + 1;
+    logger.error(`Gagal start WA (${state.startFails}): ${e?.message || e}`);
+    if (state.startFails >= 3) {
+      await rm(DATA_DIR, { recursive: true, force: true }).catch(() => {});
+      state.startFails = 0;
+    }
+    setTimeout(() => start(), 3000);
+  } finally {
+    state.starting = false;
+  }
 }
 
 export function getStatus() {
