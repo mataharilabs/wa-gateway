@@ -10,6 +10,9 @@ import pino from "pino";
 
 const DATA_DIR = process.env.DATA_DIR || "./data/auth";
 const logger = pino({ level: process.env.LOG_LEVEL || "warn" });
+// Setelah sekian kali gagal sambung ulang (bukan logout bersih), anggap sesi
+// rusak → bersihkan kredensial agar QR pairing baru muncul (tidak loop diam).
+const MAX_RECONNECT = Number(process.env.MAX_RECONNECT || 5);
 
 // State koneksi disimpan di memori proses (proses ini WAJIB hidup 24 jam).
 const state = {
@@ -18,6 +21,7 @@ const state = {
   phone: null,
   qrPng: null, // data URL PNG QR terbaru (null bila sudah tersambung)
   starting: false,
+  retries: 0, // jumlah gagal sambung ulang beruntun (reset saat "open")
 };
 
 function normalizeJid(to) {
@@ -62,6 +66,7 @@ export async function start() {
     if (connection === "open") {
       state.connected = true;
       state.qrPng = null;
+      state.retries = 0;
       state.phone = sock.user?.id ? sock.user.id.split(":")[0] : null;
       logger.warn(`WA tersambung sebagai ${state.phone}`);
     }
@@ -70,15 +75,21 @@ export async function start() {
       state.connected = false;
       const code = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = code === DisconnectReason.loggedOut;
-      logger.warn(`WA terputus (code=${code}) loggedOut=${loggedOut}`);
-      if (loggedOut) {
-        // Sesi tidak valid lagi → bersihkan agar bisa scan ulang.
+      state.retries += 1;
+      logger.warn(
+        `WA terputus (code=${code}) loggedOut=${loggedOut} retries=${state.retries}`
+      );
+      // Logout bersih ATAU gagal sambung ulang berkali-kali (sesi kemungkinan
+      // rusak) → bersihkan kredensial agar pairing baru + QR muncul. Tanpa ini,
+      // gateway bisa loop sambung-ulang diam dengan sesi mati (QR tak muncul).
+      if (loggedOut || state.retries >= MAX_RECONNECT) {
         await rm(DATA_DIR, { recursive: true, force: true }).catch(() => {});
         state.phone = null;
         state.qrPng = null;
+        state.retries = 0;
         start();
       } else {
-        // Putus sementara → sambung ulang otomatis.
+        // Putus sementara → sambung ulang otomatis (kredensial masih dipakai).
         setTimeout(() => start(), 2000);
       }
     }
