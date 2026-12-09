@@ -1,5 +1,5 @@
 import express from "express";
-import { start, getStatus, getQr, sendText, logout, listGroups } from "./wa.js";
+import { start, getStatus, getQr, sendText, sendMedia, logout, listGroups } from "./wa.js";
 
 const PORT = process.env.PORT || 8080;
 const API_KEY = process.env.GATEWAY_API_KEY || "";
@@ -42,6 +42,19 @@ app.post("/send", async (req, res) => {
     res.json({ ok: true, ...result });
   } catch (e) {
     res.status(502).json({ error: e.message || "Gagal mengirim" });
+  }
+});
+
+app.post("/send-media", async (req, res) => {
+  const { to, type, url, caption, filename } = req.body || {};
+  if (!to || !url) {
+    return res.status(400).json({ error: "Butuh 'to' dan 'url'" });
+  }
+  try {
+    const result = await sendMedia(to, type || "document", url, caption, filename);
+    res.json({ ok: true, ...result });
+  } catch (e) {
+    res.status(502).json({ error: e.message || "Gagal mengirim media" });
   }
 });
 

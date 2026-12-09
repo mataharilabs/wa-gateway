@@ -8,6 +8,8 @@ import makeWASocket, {
 } from "baileys";
 import QRCode from "qrcode";
 import pino from "pino";
+import { postWebhook } from "./webhook.js";
+import { downloadAndStore, fetchBuffer } from "./media.js";
 
 const DATA_DIR = process.env.DATA_DIR || "./data/auth";
 const logger = pino({ level: process.env.LOG_LEVEL || "warn" });
@@ -21,7 +23,52 @@ const state = {
   starting: false,
   retries: 0, // jumlah gagal sambung ulang beruntun (reset saat "open")
   startFails: 0, // jumlah gagal start() beruntun (reset saat sukses)
+  // id pesan yang KITA kirim lewat API; dipakai agar echo messages.upsert
+  // (fromMe) dari kirim API kita sendiri tidak diteruskan dua kali ke CRM.
+  sentIds: new Set(),
 };
+
+const WA_STATUS = { 0: "failed", 2: "sent", 3: "delivered", 4: "read", 5: "read" };
+
+function numberFromJid(jid) {
+  return String(jid || "").split("@")[0].split(":")[0];
+}
+
+function contextStanzaId(node) {
+  return node?.contextInfo?.stanzaId || null;
+}
+
+// Map a Baileys message into the CRM webhook contract, or null to ignore.
+function describeMessage(m) {
+  const msg = m.message;
+  if (!msg) return null;
+
+  const base = {
+    quotedId: null,
+    body: undefined,
+    mediaType: null, // image|video|document|audio when there is media to fetch
+    filename: undefined,
+  };
+
+  if (msg.conversation || msg.extendedTextMessage) {
+    const node = msg.extendedTextMessage;
+    return { ...base, type: "text", body: msg.conversation || node?.text || "", quotedId: contextStanzaId(node) };
+  }
+  if (msg.imageMessage) {
+    return { ...base, type: "image", body: msg.imageMessage.caption || "", mediaType: "image", quotedId: contextStanzaId(msg.imageMessage) };
+  }
+  if (msg.videoMessage) {
+    return { ...base, type: "video", body: msg.videoMessage.caption || "", mediaType: "video", quotedId: contextStanzaId(msg.videoMessage) };
+  }
+  if (msg.documentMessage) {
+    return { ...base, type: "document", body: msg.documentMessage.caption || "", mediaType: "document", filename: msg.documentMessage.fileName, quotedId: contextStanzaId(msg.documentMessage) };
+  }
+  if (msg.audioMessage) {
+    return { ...base, type: "audio", mediaType: "audio", quotedId: contextStanzaId(msg.audioMessage) };
+  }
+  // reactions, protocol, poll, etc. → ignore
+  return null;
+}
 
 function normalizeJid(to) {
   let d = String(to).replace(/\D/g, "");
@@ -112,6 +159,7 @@ export async function start() {
         } catch {
           state.qrPng = null;
         }
+        void postWebhook({ event: "connection", state: "qr_required" });
       }
 
       if (connection === "open") {
@@ -120,10 +168,12 @@ export async function start() {
         state.retries = 0;
         state.phone = sock.user?.id ? sock.user.id.split(":")[0] : null;
         logger.warn(`WA tersambung sebagai ${state.phone}`);
+        void postWebhook({ event: "connection", state: "connected" });
       }
 
       if (connection === "close") {
         state.connected = false;
+        void postWebhook({ event: "connection", state: "disconnected" });
         const code = lastDisconnect?.error?.output?.statusCode;
         // Hanya 401 (logout) / 403 (diblokir) yang menandakan sesi tak valid →
         // bersihkan agar scan ulang (QR baru). Kode lain (mis. 405/428/515)
@@ -149,6 +199,31 @@ export async function start() {
         }
       }
     });
+
+    // Pesan masuk (dan pesan dari HP kita sendiri) → teruskan ke CRM.
+    sock.ev.on("messages.upsert", async ({ messages, type }) => {
+      if (type !== "notify") return;
+      for (const m of messages) {
+        try {
+          await handleIncoming(sock, m);
+        } catch (e) {
+          logger.warn(`Gagal proses pesan masuk: ${e?.message || e}`);
+        }
+      }
+    });
+
+    // Perubahan status kirim (centang) → teruskan ke CRM.
+    sock.ev.on("messages.update", async (updates) => {
+      for (const u of updates) {
+        const status = u?.update?.status;
+        if (status == null) continue;
+        await postWebhook({
+          event: "status",
+          id: u.key?.id,
+          status: WA_STATUS[status] || "sent",
+        });
+      }
+    });
   } catch (e) {
     // Gagal memulai (mis. file kredensial rusak). JANGAN biarkan state.starting
     // macet — itu yang bikin gateway nyangkut "connecting" selamanya & logout pun
@@ -164,6 +239,59 @@ export async function start() {
   } finally {
     state.starting = false;
   }
+}
+
+async function handleIncoming(sock, m) {
+  const key = m.key;
+  const jid = key?.remoteJid || "";
+  if (jid === "status@broadcast") return; // status / story
+  if (jid.endsWith("@g.us")) return; // grup
+  const fromMe = Boolean(key?.fromMe);
+  // Lewati echo dari kiriman API kita sendiri (CRM sudah mencatatnya).
+  if (fromMe && state.sentIds.has(key.id)) {
+    state.sentIds.delete(key.id);
+    return;
+  }
+
+  const desc = describeMessage(m);
+  if (!desc) return;
+
+  let mediaUrl = null;
+  let mediaMime = null;
+  if (desc.mediaType) {
+    const stored = await downloadAndStore(sock, m);
+    mediaUrl = stored.url;
+    mediaMime = stored.mime;
+  }
+
+  await postWebhook({
+    event: "message",
+    id: key.id,
+    from: numberFromJid(jid),
+    fromMe,
+    pushName: m.pushName || undefined,
+    type: desc.type,
+    body: desc.body,
+    mediaUrl,
+    mediaMime,
+    quotedId: desc.quotedId || undefined,
+    timestamp: Number(m.messageTimestamp) || undefined,
+  });
+}
+
+function guessMime(filename) {
+  const ext = (filename || "").split(".").pop()?.toLowerCase();
+  const map = {
+    pdf: "application/pdf",
+    doc: "application/msword",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xls: "application/vnd.ms-excel",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+  };
+  return map[ext] || "application/octet-stream";
 }
 
 export function getStatus() {
@@ -184,8 +312,30 @@ export async function sendText(to, message) {
   }
   // Bila sudah berupa JID (mis. grup ...@g.us), pakai apa adanya; selain itu normalisasi nomor.
   const jid = String(to).includes("@") ? String(to) : normalizeJid(to);
-  await state.sock.sendMessage(jid, { text: message });
-  return { to: jid };
+  const sent = await state.sock.sendMessage(jid, { text: message });
+  const id = sent?.key?.id || null;
+  if (id) state.sentIds.add(id);
+  return { to: jid, id };
+}
+
+export async function sendMedia(to, type, url, caption, filename) {
+  if (!state.sock || !state.connected) {
+    throw new Error("WhatsApp belum tersambung");
+  }
+  if (!url) throw new Error("Butuh 'url' media");
+  const jid = String(to).includes("@") ? String(to) : normalizeJid(to);
+  const buffer = await fetchBuffer(url);
+
+  let content;
+  if (type === "image") content = { image: buffer, caption };
+  else if (type === "video") content = { video: buffer, caption };
+  else if (type === "audio") content = { audio: buffer, mimetype: "audio/mp4" };
+  else content = { document: buffer, fileName: filename || "file", caption, mimetype: guessMime(filename) };
+
+  const sent = await state.sock.sendMessage(jid, content);
+  const id = sent?.key?.id || null;
+  if (id) state.sentIds.add(id);
+  return { to: jid, id };
 }
 
 export async function listGroups() {

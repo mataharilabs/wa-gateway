@@ -12,6 +12,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1187.0",
     "baileys": "^6.7.24",
     "express": "^4.21.2",
     "pino": "^9.5.0",
