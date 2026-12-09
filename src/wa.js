@@ -268,6 +268,7 @@ async function handleIncoming(sock, m) {
     event: "message",
     id: key.id,
     from: numberFromJid(jid),
+    fromJid: jid, // full WhatsApp JID (…@s.whatsapp.net or …@lid) for exact-reply
     fromMe,
     pushName: m.pushName || undefined,
     type: desc.type,
